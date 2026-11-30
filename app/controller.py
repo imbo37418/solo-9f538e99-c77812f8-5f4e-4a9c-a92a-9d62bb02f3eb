@@ -12,7 +12,11 @@
 - 就绪数 >= 2 的组换版时先杀一个旧进程再开候选（不占用全场的额外名额）；
   单副本组只能用那个额外名额起候选，名额被占时排队等待。
 - 候选启动失败：释放名额，旧进程继续服务，可自动/手动重试。
-- 只有当组内所有副本的【实读值】都等于新版文本时才上报完成。
+- 同一键连续发版：被新版本取代的候选立即撤下，不再接单、不替换在服副本；
+  它退出前仍占全场名额，退出后静默收割：不计入当前目标的失败、不触发退避。
+  名额一空即可启动最新候选，无须等被撤候选原定的就绪时间。
+- 换版期间只改别的键：本组按原目标继续换版，完成记录写触发本组的版号。
+- 只有当组内所有副本的【实读值】都等于本组目标文本时才上报完成。
 """
 from __future__ import annotations
 
@@ -86,18 +90,25 @@ def event(msg: str) -> None:
 class Member:
     """一个真实样例进程。"""
 
-    def __init__(self, mid: str, proc: subprocess.Popen, port: int, fingerprint: str | None):
+    def __init__(self, mid: str, proc: subprocess.Popen, port: int,
+                 fingerprint: str | None, rollout_version: int, is_candidate: bool):
         self.id = mid
         self.proc = proc
         self.port = port
         self.fingerprint = fingerprint      # subPath：启动时所挂键正文的哈希；dir：None
+        self.rollout_version = rollout_version  # 启动时本组的目标发布版号
+        self.is_candidate = is_candidate    # 是否为某次换版起的候选（而非基线/补位）
+        self.superseded = False             # 尚未就绪即被更新的发布版取代
         self.state = "starting"             # starting | ready | terminating
         self.started_at = time.monotonic()
         self.terminating_since: float | None = None
 
     def alive(self) -> bool:
-        """是否占用全场进程名额（等待就绪的也算）。"""
-        return self.state in ("starting", "ready")
+        """是否占用全场进程名额（等待就绪的、被撤下尚未退出的也都算）。"""
+        if self.state in ("starting", "ready"):
+            return True
+        # 撤下的候选在【实际退出前】仍占名额，避免同一时刻多开一台。
+        return self.state == "terminating" and self.superseded
 
     def view(self) -> dict:
         return {
@@ -106,6 +117,9 @@ class Member:
             "port": self.port,
             "state": self.state,
             "fingerprint": (self.fingerprint or "")[:8] or None,
+            "rollout_version": self.rollout_version,
+            "candidate": self.is_candidate,
+            "superseded": self.superseded,
             "age_seconds": round(time.monotonic() - self.started_at, 1),
         }
 
@@ -120,6 +134,7 @@ class Group:
         # 换版目标（subpath 组）；None 表示当前没有在进行换版
         self.target_fp: str | None = None
         self.target_text: str | None = None
+        self.target_version: int | None = None    # 触发本组本次换版的发布版号
         self.chaos = {"delay": 0.0, "fail": False}   # 本次发版注入的演练参数
         self.retry_at: float | None = None
         self.attempts = 0
@@ -127,13 +142,24 @@ class Group:
         self.last_rollout: dict | None = None
 
     def ready(self) -> list[Member]:
-        return [m for m in self.members if m.state == "ready"]
+        # 被取代的候选即便探针曾通过也不得进入路由。
+        return [m for m in self.members if m.state == "ready" and not m.superseded]
 
     def starting(self) -> list[Member]:
-        return [m for m in self.members if m.state == "starting"]
+        # 已被撤下的候选不算“正在就绪”，否则会阻塞换版推进。
+        return [m for m in self.members if m.state == "starting" and not m.superseded]
 
     def alive_count(self) -> int:
         return sum(1 for m in self.members if m.alive())
+
+    def stale_candidate(self, m: Member) -> bool:
+        """候选是否已被更新的发布版取代。
+
+        判据是本组当前目标正文：快照指纹与目标不符即为被取代。
+        用指纹而非版本号，避免“同文本重发/回滚到同一正文”时误撤好候选。
+        """
+        return (m.is_candidate and self.target_fp is not None
+                and m.fingerprint != self.target_fp)
 
     def view(self) -> dict:
         return {
@@ -144,6 +170,7 @@ class Group:
             "running": self.alive_count(),
             "ready": len(self.ready()),
             "status": self.status,
+            "target_version": self.target_version,
             "attempts": self.attempts,
             "members": [m.view() for m in self.members],
             "last_rollout": self.last_rollout,
@@ -208,7 +235,7 @@ def release_port(port: int) -> None:
     USED_PORTS.discard(port)
 
 
-def spawn_member(g: Group) -> Member:
+def spawn_member(g: Group, is_candidate: bool = False) -> Member:
     """起一个真实样例进程。subpath 组在此刻生成键正文快照（绑定挂载语义）。"""
     global _counter
     _counter += 1
@@ -221,24 +248,29 @@ def spawn_member(g: Group) -> Member:
         "PROC_ID": mid,
         "PORT": str(port),
         "READY_DELAY": str(g.chaos["delay"]),
-        "FAIL_START": "1" if g.chaos["fail"] else "0",
+        "FAIL_START": "1" if (is_candidate and g.chaos["fail"]) else "0",
     })
     fingerprint = None
+    rollout_version = VERSION
     if g.mode == "dir":
         env["MOUNT_DIR"] = str(CM_DIR)
     else:
         # subPath：把发版时的键正文复制成该进程私有的挂载文件，
         # 之后 ConfigMap 再变，本进程读到的仍是这份快照。
-        text = g.target_text if g.target_text is not None else read_key(g.key)
-        g.target_text = text
-        g.target_fp = fp_of(text)
+        # 候选必须锁定【本次换版目标】，不能读当前卷上的正文——
+        # 否则同一键连发两版时会错误地挂到更新版本上。
+        if is_candidate and g.target_text is not None:
+            text = g.target_text
+            rollout_version = g.target_version if g.target_version is not None else VERSION
+        else:
+            text = read_key(g.key)
         snap = MOUNTS_DIR / mid
         snap.mkdir(parents=True, exist_ok=True)
         (snap / g.key).write_text(text)
         env["KEY"] = g.key
         env["MOUNT_FILE"] = str(snap / g.key)
         fingerprint = fp_of(text)
-    if g.chaos["fail"]:
+    if is_candidate and g.chaos["fail"]:
         # fail 只注入一次：本次候选失败后，重试的候选正常启动。
         g.chaos["fail"] = False
         event(f"[{g.name}] candidate {mid} 注入启动失败（一次性）")
@@ -247,14 +279,32 @@ def spawn_member(g: Group) -> Member:
         [sys.executable, str(SAMPLE_APP)],
         env=env, cwd=str(APP_DIR), stdout=log, stderr=log,
     )
-    m = Member(mid, proc, port, fingerprint)
+    m = Member(mid, proc, port, fingerprint, rollout_version, is_candidate)
     g.members.append(m)
     pids = read_pids()
     pids[mid] = proc.pid
     PIDS_FILE.write_text(json.dumps(pids))
     event(f"[{g.name}] 启动进程 {mid} pid={proc.pid} port={port} "
-          f"fp={(fingerprint or '')[:8] or '-'} delay={env['READY_DELAY']}s")
+          f"fp={(fingerprint or '')[:8] or '-'} v{rollout_version} "
+          f"candidate={is_candidate} delay={env['READY_DELAY']}s")
     return m
+
+
+def supersede_candidate(g: Group, m: Member) -> None:
+    """撤下尚未就绪、已被更新发布版取代的候选。
+
+    改为 terminating 并标记 superseded：不再就绪、不进路由；
+    但在【实际退出前】仍占全场名额，所以不能当成普通退役进程立即释放名额。
+    """
+    m.superseded = True
+    m.state = "terminating"
+    m.terminating_since = time.monotonic()
+    try:
+        m.proc.terminate()
+    except ProcessLookupError:
+        pass
+    event(f"[{g.name}] 撤下候选 {m.id} pid={m.proc.pid}"
+          f"（已被 v{g.target_version} 取代，不接单，退出前仍占名额）")
 
 
 def terminate_member(g: Group, m: Member, reason: str) -> None:
@@ -277,18 +327,22 @@ def read_pids() -> dict:
 # ---------------------------------------------------------------- 调度引擎
 
 async def poll_health(m: Member) -> bool:
+    """就绪探针：HTTP 200 且进程在探针期间没有退出。"""
     try:
         r = await HTTP.get(f"http://127.0.0.1:{m.port}/healthz")
-        return r.status_code == 200
     except httpx.HTTPError:
         return False
+    return r.status_code == 200 and m.proc.poll() is None
 
 
 async def verify_group(g: Group) -> bool:
-    """完成判定：组内每个副本的实读值都必须等于新版正文。"""
+    """完成判定：组内每个副本的实读值都必须等于本组目标正文。"""
     if g.mode != "subpath" or g.target_text is None:
         return True
-    for m in g.ready():
+    ready = g.ready()
+    if not ready:
+        return False
+    for m in ready:
         try:
             r = await HTTP.get(f"http://127.0.0.1:{m.port}/serve")
             if r.json()["values"].get(g.key) != g.target_text:
@@ -301,17 +355,21 @@ async def verify_group(g: Group) -> bool:
 def complete_rollout(g: Group) -> None:
     g.status = "current"
     g.last_rollout = {
-        "version": VERSION,
+        # 记录触发本组本次换版的发布版号（而非全局最新版号）：
+        # 换版期间可能又有发布只改了别的键。
+        "version": g.target_version if g.target_version is not None else VERSION,
         "finished_at": now_iso(),
         "attempts": g.attempts + 1,
         "result": "complete（所有副本实读值均符合新版）",
     }
     g.target_fp = None
     g.target_text = None
+    g.target_version = None
     g.chaos = {"delay": 0.0, "fail": False}
     g.retry_at = None
     g.attempts = 0
-    event(f"[{g.name}] 换版完成：{len(g.ready())} 个副本实读值均符合 v{VERSION}")
+    event(f"[{g.name}] 换版完成：{len(g.ready())} 个副本实读值均符合 "
+          f"v{g.last_rollout['version']}")
 
 
 async def engine_step() -> None:
@@ -325,6 +383,12 @@ async def engine_step() -> None:
                 if rc is not None:
                     g.members.remove(m)
                     release_port(m.port)
+                    pids = read_pids()
+                    pids.pop(m.id, None)
+                    PIDS_FILE.write_text(json.dumps(pids))
+                    if m.superseded:
+                        # 被取代的候选退出：不计失败、不触发退避、不影响换版目标。
+                        event(f"[{g.name}] 被取代候选 {m.id} 已退出(rc={rc})，名额释放，不计失败")
                 elif now - (m.terminating_since or now) > 5:
                     m.proc.kill()
                 continue
@@ -335,8 +399,21 @@ async def engine_step() -> None:
             pids = read_pids()
             pids.pop(m.id, None)
             PIDS_FILE.write_text(json.dumps(pids))
+            if m.superseded:
+                # 撤下后自行退出（未走到 terminating 分支）同样静默处理。
+                event(f"[{g.name}] 被取代候选 {m.id} 已退出(rc={rc})，名额释放，不计失败")
+                continue
             if m.state == "starting":
-                # 候选启动失败：释放名额，旧进程仍在服务，稍后重试。
+                if not m.is_candidate:
+                    # 基线/补位进程起不来：按进程缺失补位，不污染换版重试计数。
+                    event(f"[{g.name}] 进程 {m.id} 启动失败(rc={rc})，将补位")
+                    continue
+                if g.stale_candidate(m):
+                    # 已被取代的候选迟到退出：不能算到当前目标头上。
+                    event(f"[{g.name}] 候选 {m.id}（v{m.rollout_version}）启动失败(rc={rc})，"
+                          f"目标已更新到 v{g.target_version}，名额释放，不计入本版")
+                    continue
+                # 当前目标的候选启动失败：释放名额，旧进程仍在服务，稍后重试。
                 g.attempts += 1
                 g.retry_at = now + RETRY_BACKOFF
                 g.status = "retry_pending"
@@ -347,6 +424,7 @@ async def engine_step() -> None:
                 if g.mode == "subpath" and g.target_fp is None:
                     g.target_text = read_key(g.key)
                     g.target_fp = fp_of(g.target_text)
+                    g.target_version = VERSION
                     g.status = "rolling"
 
     # 2) 轮询候选的就绪探针
@@ -354,15 +432,20 @@ async def engine_step() -> None:
         for m in list(g.members):
             if m.state != "starting":
                 continue
-            if await poll_health(m):
-                m.state = "ready"
-                event(f"[{g.name}] 候选 {m.id} 就绪")
-                ready = g.ready()
-                if len(ready) > g.replicas:
-                    # surge 换版（单副本组）：候选就绪后退役旧进程，就绪数不掉。
-                    stale = [x for x in ready if x.fingerprint != g.target_fp]
-                    if stale:
-                        terminate_member(g, stale[0], "候选已就绪，退役旧进程")
+            if not await poll_health(m):
+                continue
+            if g.stale_candidate(m):
+                # 探针通过后才被取代的候选：不得就绪，立即撤下。
+                supersede_candidate(g, m)
+                continue
+            m.state = "ready"
+            event(f"[{g.name}] 候选 {m.id} 就绪")
+            ready = g.ready()
+            if g.target_fp is not None and len(ready) > g.replicas:
+                # surge 换版（单副本组）：候选就绪后退役旧进程，就绪数不掉。
+                stale = [x for x in ready if x.fingerprint != g.target_fp]
+                if stale:
+                    terminate_member(g, stale[0], "候选已就绪，退役旧进程")
 
     # 3) 推进各组换版
     alive = total_alive()
@@ -386,6 +469,11 @@ async def engine_step() -> None:
         if g.target_fp is None:
             continue  # 所挂键正文没变，无需重建
 
+        # 已被新版本取代的候选：立即撤下，不参与就绪等待。
+        for m in list(g.members):
+            if m.state == "starting" and g.stale_candidate(m):
+                supersede_candidate(g, m)
+
         if g.starting():
             g.status = "waiting_ready"
             continue
@@ -398,14 +486,16 @@ async def engine_step() -> None:
                 complete_rollout(g)
             continue
 
-        # 需要开候选。就绪数 >= 2 的组先杀一个旧的再开（不占用全场额外名额）；
+        # 需要开候选。就绪数 >= 2 的组先杀一个旧进程再开（不占用全场额外名额）；
         # 否则（单副本组）必须占用全场唯一的名额，被占时只能等。
+        # 名额按 alive 判定：被撤下的候选在【实际退出前】仍占名额，
+        # 所以这里不会越过 MAX_EXTRA。
         if stale and len(ready) >= 2:
             terminate_member(g, stale[0], "先杀旧进程腾位（组内仍留有就绪进程）")
-            spawn_member(g)  # alive 不变
+            spawn_member(g, is_candidate=True)  # alive 不变（退役进程已释放名额）
             g.status = "rolling"
         elif alive < budget:
-            spawn_member(g)
+            spawn_member(g, is_candidate=True)
             alive += 1
             g.status = "rolling"
         else:
@@ -529,6 +619,7 @@ async def publish(req: PublishRequest):
             opt = req.group_options.get(g.name, GroupOptions())
             g.target_text = changed[g.key]
             g.target_fp = fp_of(g.target_text)
+            g.target_version = VERSION
             g.chaos = {
                 "delay": opt.delay_ready_seconds
                          if opt.delay_ready_seconds is not None else req.delay_ready_seconds,
@@ -569,12 +660,19 @@ async def call_group(name: str):
     ready = g.ready()
     if not ready:
         raise HTTPException(503, f"组 {name} 当前没有就绪进程")
-    m = random.choice(ready)
-    try:
-        r = await HTTP.get(f"http://127.0.0.1:{m.port}/serve")
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, f"接单进程不可达: {exc!r}")
-    data = r.json()
+    # 探针通过到真正接单之间进程可能刚退出，换一个再试。
+    for _ in range(3):
+        m = random.choice(ready)
+        try:
+            r = await HTTP.get(f"http://127.0.0.1:{m.port}/serve")
+            data = r.json()
+            break
+        except (httpx.HTTPError, ValueError):
+            ready = [x for x in ready if x is not m]
+            if not ready:
+                raise HTTPException(503, f"组 {name} 当前没有存活就绪进程")
+    else:
+        raise HTTPException(502, "接单进程均不可达")
     return {
         "group": name,
         "served_by": {"id": m.id, "pid": data["pid"], "port": m.port,

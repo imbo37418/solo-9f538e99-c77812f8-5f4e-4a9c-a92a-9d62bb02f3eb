@@ -1,4 +1,4 @@
-"""交错换版演练脚本：对运行中的控制器执行三组场景并断言。
+"""交错换版演练脚本：对运行中的控制器执行场景并断言。
 
 用法: python scripts/demo_interleaved.py [--base http://127.0.0.1:8000]
 
@@ -9,6 +9,10 @@
        手动重试后换版成功。
 场景C 正文没变不重建：只改 features.txt 时 sub-single 进程不动；
        用相同文本再发版 -> 任何组都不重建。目录挂载组全程 pid 不变读新值。
+场景D 同键连发两版：旧的未就绪候选被新版本取代 -> 撤下、从不接单；
+       撤下候选退出前仍占名额，退出后名额立即给最新候选；
+       退出不计失败/退避，完成记录写触发本组的版号。
+场景E 换版期间只改另一键：本组按原目标继续换版，完成记录仍是原触发版号。
 """
 import argparse
 import asyncio
@@ -181,6 +185,93 @@ async def scenario_c(c: httpx.AsyncClient, base: str) -> None:
     check(bad.status_code == 400, "不允许新增键（只允许改现有键）")
 
 
+async def wait_current(c: httpx.AsyncClient, base: str, name: str,
+                       timeout: float = 30) -> dict | None:
+    end = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < end:
+        g = await groups(c, base)
+        s = g["groups"][name]
+        if s["status"] == "current" and s["ready"] == s["desired"]:
+            return g
+        await asyncio.sleep(0.5)
+    return None
+
+
+async def scenario_d(c: httpx.AsyncClient, base: str) -> None:
+    print("\n=== 场景D：同一键连发两版，旧候选被取代后不得接单/不得计失败 ===")
+    before = await groups(c, base)
+    old = live_members(before["groups"]["sub-single"])[0]
+    old_greet = (await call(c, base, "sub-single"))["values_read_by_process"]["greeting.txt"]
+    ver = (await cm(c, base))["version"]
+    v2, v3 = f"hello A v{ver + 1}", f"hello B v{ver + 2}"
+    await c.post(f"{base}/configmap/publish", json={
+        "changes": {"greeting.txt": v2},
+        "group_options": {"sub-single": {"delay_ready_seconds": 8}},
+    })
+    await asyncio.sleep(1.0)          # v2 候选已启动但还没就绪
+    await c.post(f"{base}/configmap/publish", json={
+        "changes": {"greeting.txt": v3},
+        "group_options": {"sub-single": {"delay_ready_seconds": 0}},
+    })
+    v3ver = (await cm(c, base))["version"]
+
+    bad_serve = old_replaced = False
+    max_extra = 0
+    t0 = asyncio.get_event_loop().time()
+    while asyncio.get_event_loop().time() - t0 < 8:
+        g = await groups(c, base)
+        max_extra = max(max_extra, g["extra"])
+        for m in g["groups"]["sub-single"]["members"]:
+            if m["superseded"] and m["state"] == "ready":
+                bad_serve = True
+        try:
+            r = await call(c, base, "sub-single")
+            got = r["values_read_by_process"]["greeting.txt"]
+            if got == v2:
+                bad_serve = True
+            if (got != v3 and got != old_greet
+                    and r["served_by"]["pid"] != old["pid"]):
+                old_replaced = True
+        except httpx.HTTPStatusError:
+            bad_serve = True          # 组内不应出现“无人接单”
+        await asyncio.sleep(0.4)
+    done = await wait_current(c, base, "sub-single", timeout=25)
+    ro = (await c.get(f"{base}/rollouts")).json()["sub-single"]
+    check(not bad_serve, "被取代的 v2 候选从未接单（换版中始终有进程接单）")
+    check(not old_replaced, "被取代的候选没有替换在服副本")
+    check(max_extra <= 1, f"撤下候选退出前仍占名额，extra 始终 <=1（max={max_extra}）")
+    check(done is not None, "最新候选在名额释放后完成（未等 v2 原定就绪时间）")
+    if done:
+        r = await call(c, base, "sub-single")
+        check(r["values_read_by_process"]["greeting.txt"] == v3, "完成后读到最新正文")
+    check(ro.get("status") == "current", "rollouts=current")
+    check(ro.get("attempts") in (0, None), f"被撤候选退出未计失败（attempts={ro.get('attempts')}）")
+    check(ro.get("last_rollout", {}).get("version") == v3ver,
+          f"完成记录版号=触发版 {v3ver}（实际 {ro.get('last_rollout', {}).get('version')}）")
+
+
+async def scenario_e(c: httpx.AsyncClient, base: str) -> None:
+    print("\n=== 场景E：本组换版期间只改另一键，仍按原目标完成并记录原版号 ===")
+    ver = (await cm(c, base))["version"]
+    greet_v = f"hello slow v{ver + 1}"
+    await c.post(f"{base}/configmap/publish", json={
+        "changes": {"greeting.txt": greet_v},
+        "group_options": {"sub-single": {"delay_ready_seconds": 6}},
+    })
+    single_version = (await cm(c, base))["version"]
+    await asyncio.sleep(1.0)
+    await c.post(f"{base}/configmap/publish", json={"changes": {"features.txt": f"feature=other v{ver + 2}"}})
+    done = await wait_current(c, base, "sub-single", timeout=30)
+    ro = (await c.get(f"{base}/rollouts")).json()["sub-single"]
+    check(done is not None, "只改另一键时本组仍完成换版")
+    if done:
+        r = await call(c, base, "sub-single")
+        check(r["values_read_by_process"]["greeting.txt"] == greet_v, "本组按原目标正文换版")
+    check(ro.get("last_rollout", {}).get("version") == single_version,
+          f"完成记录=触发本组的版号 {single_version}"
+          f"（实际 {ro.get('last_rollout', {}).get('version')}）")
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8000")
@@ -193,6 +284,8 @@ async def main() -> None:
         await scenario_a(c, args.base)
         await scenario_b(c, args.base)
         await scenario_c(c, args.base)
+        await scenario_d(c, args.base)
+        await scenario_e(c, args.base)
     print("\n==== 汇总 ====")
     if FAILURES:
         seen, uniq = set(), []
